@@ -33,6 +33,7 @@
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "qemu/notify.h"
+#include "exec/translation-block.h"
 
 /* smbus_xbox_smc.c: was the reset in progress requested as a warm reset? */
 bool xbox_smc_take_warm_reset(void);
@@ -78,6 +79,10 @@ bool xbox_smc_take_warm_reset(void);
  * thousands of byte-program cycles of a bank flash into a single disk write. */
 #define XENIUM_FLASH_FLUSH_DELAY_MS 2000
 #define MCPX_SIZE (512)
+#define MCPX_PAGE_SIZE 4096u
+
+#define ROM_START 0xFF000000
+#define ROM_AREA  0x01000000
 
 extern MemoryRegion *rom_memory__; //FIXME
 
@@ -157,6 +162,8 @@ typedef struct XeniumState {
     SysBusDevice dev_sysbus;
     MemoryRegion io;
     MemoryRegion flash_mem;
+    MemoryRegion *mcpx_mem;
+    bool have_bootrom;
 
     // SPI
     bool sck;
@@ -583,6 +590,31 @@ static const MemoryRegionOps xenium_flash_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/* Fill the page under the boot ROM with what the flash presents there in the
+ * current bank. Without a boot ROM the whole page is flash, so the CPU boots
+ * straight from the image's own reset vector. */
+static void xenium_prime_mcpx_page(XeniumState *s)
+{
+    uint8_t *data = memory_region_get_ram_ptr(s->mcpx_mem);
+    ram_addr_t ram_addr = memory_region_get_ram_addr(s->mcpx_mem);
+    unsigned int primed = MCPX_PAGE_SIZE - (s->have_bootrom ? MCPX_SIZE : 0);
+
+    for (unsigned int i = 0; i < primed; i++) {
+        hwaddr off = ROM_AREA - MCPX_PAGE_SIZE + i;
+        off %= XeniumBank[s->bank_control].size;
+        off |= XeniumBank[s->bank_control].offset;
+        data[i] = xenium_raw[off];
+    }
+
+    if (s->have_bootrom) {
+        memcpy(data + primed, mcpx_raw, MCPX_SIZE);
+    }
+
+    /* The page may hold code translated before the reset. */
+    tb_invalidate_phys_range(NULL, ram_addr, ram_addr + MCPX_PAGE_SIZE - 1);
+    memory_region_set_dirty(s->mcpx_mem, 0, MCPX_PAGE_SIZE);
+}
+
 /* The bank register survives a warm reset (that is how a slot is booted);
  * a power cycle, or a reset from the host UI, comes up on the bootloader. */
 static void xenium_reset(DeviceState *dev)
@@ -596,6 +628,10 @@ static void xenium_reset(DeviceState *dev)
     }
     s->flash_state = XENIUM_MEMORY_STATE_NORMAL;
     s->flash_cycle = 1;
+
+    /* The overlay is shown again on every reset, and a warm reset may boot
+     * another bank than the last one. */
+    xenium_prime_mcpx_page(s);
 }
 
 static void xenium_realize(DeviceState *dev, Error **errp)
@@ -616,7 +652,6 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     //Read MCPX Dump (512 bytes)
     const char *bootrom_file =
         object_property_get_str(qdev_get_machine(), "bootrom", NULL);
-    bool have_bootrom = false;
 
     if ((bootrom_file != NULL) && *bootrom_file) {
         char *filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, bootrom_file);
@@ -625,7 +660,7 @@ static void xenium_realize(DeviceState *dev, Error **errp)
         /* Read in MCPX ROM over last 512 bytes of BIOS data */
         int fd = qemu_open(filename, O_RDONLY | O_BINARY, NULL);
         assert(fd >= 0);
-        have_bootrom = read(fd, mcpx_raw, MCPX_SIZE) == MCPX_SIZE;
+        s->have_bootrom = read(fd, mcpx_raw, MCPX_SIZE) == MCPX_SIZE;
         close(fd);
         g_free(filename);
     }
@@ -645,9 +680,6 @@ static void xenium_realize(DeviceState *dev, Error **errp)
     s->exit_notifier.notify = xenium_flash_exit_notify;
     qemu_add_exit_notifier(&s->exit_notifier);
 
-    #define ROM_START 0xFF000000
-    #define ROM_AREA  0x01000000
-
     memory_region_init_rom_device(&s->flash_mem, OBJECT(s), &xenium_flash_ops, s, "xenium.bios", ROM_AREA, &err);
     memory_region_rom_device_set_romd(&s->flash_mem, false);
 
@@ -662,31 +694,17 @@ static void xenium_realize(DeviceState *dev, Error **errp)
      * aligned to stay off the slow path, so the rest of the page is primed
      * with what the flash presents there - otherwise the 2BL, which sits right
      * below the boot ROM, reads back as zeroes. The bank does not change while
-     * this overlay is visible, so priming it once here stays correct.
+     * this overlay is visible, so priming it at each reset stays correct.
      *
      * The subregion has to be named "xbox.mcpx": xbox_lpc_enable_mcpx_rom()
      * looks it up by that name to switch the boot ROM off once the 2BL is done
      * with it, which is why it is added directly rather than by alias. */
-    unsigned int page_size = 4096;
-    MemoryRegion *mr_mcpx = g_malloc(sizeof(MemoryRegion));
-    memory_region_init_ram(mr_mcpx, NULL, "xbox.mcpx", page_size, &err);
-    uint8_t *mcpx_data = memory_region_get_ram_ptr(mr_mcpx);
-
-    unsigned int primed = have_bootrom ? page_size - MCPX_SIZE : page_size;
-    for (unsigned int i = 0; i < primed; i++) {
-        hwaddr off = ROM_AREA - page_size + i;
-        off %= XeniumBank[s->bank_control].size;
-        off |= XeniumBank[s->bank_control].offset;
-        mcpx_data[i] = xenium_raw[off];
-    }
-
-    /* Without a boot ROM the whole page stays flash, so the CPU boots straight
-     * from the image's own reset vector. */
-    if (have_bootrom) {
-        memcpy(mcpx_data + page_size - MCPX_SIZE, mcpx_raw, MCPX_SIZE);
-    }
-
-    memory_region_add_subregion_overlap(rom_memory__, -page_size, mr_mcpx, 1);
+    s->mcpx_mem = g_malloc(sizeof(MemoryRegion));
+    memory_region_init_ram(s->mcpx_mem, NULL, "xbox.mcpx", MCPX_PAGE_SIZE,
+                           &err);
+    xenium_prime_mcpx_page(s);
+    memory_region_add_subregion_overlap(rom_memory__, -MCPX_PAGE_SIZE,
+                                        s->mcpx_mem, 1);
 
     //Register Xenium Chip IO
     memory_region_init_io(&s->io, OBJECT(s), &xenium_io_ops, s, "xenium.io", 2);   // 0xEE & 0xEF
