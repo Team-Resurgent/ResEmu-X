@@ -20,6 +20,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/option.h"
+#include "qemu/config-file.h"
 #include "qemu/datadir.h"
 #include "hw/hw.h"
 #include "hw/loader.h"
@@ -40,8 +41,9 @@
 #include "system/arch_init.h"
 #include "system/memory.h"
 
-/* Set by the machine setup (vl.c) when a modchip is active and provides its own
- * flash mapping. */
+/* Set when a modchip is active and provides its own flash mapping: by the
+ * machine setup (vl.c) for the one chosen in the settings, or by
+ * xbox_flash_init() for one given with -device. */
 bool modchip_enabled;
 #include "system/address-spaces.h"
 #include "cpu.h"
@@ -64,9 +66,24 @@ bool modchip_enabled;
 
 #define MAX_IDE_BUS 2
 
+static int xbox_device_is_modchip(void *opaque, QemuOpts *opts, Error **errp)
+{
+    const char *driver = qemu_opt_get(opts, "driver");
+
+    return driver != NULL && g_str_has_prefix(driver, "modchip-");
+}
+
 /* FIXME: Clean this up and propagate errors to UI */
 static void xbox_flash_init(MachineState *ms, MemoryRegion *rom_memory)
 {
+    /* -device modchips are realized after the board is built, too late to say so
+     * themselves. The JSON form of -device is not covered: vl.c keeps it in a
+     * list of its own. */
+    if (qemu_opts_foreach(qemu_find_opts("device"), xbox_device_is_modchip,
+                          NULL, NULL)) {
+        modchip_enabled = true;
+    }
+
     /* When a modchip is enabled it provides its own flash mapping, so skip the
      * normal BIOS/MCPX setup only in that case. Otherwise do it here so the
      * machine boots from the selected Flash ROM as usual. */
